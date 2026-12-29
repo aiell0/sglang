@@ -10,6 +10,7 @@ from sglang.kernels.ops.activation.softcap import (
     softcap_inplace_logits as fused_softcap,
 )
 from sglang.kernels.ops.layernorm import inkling2_norm_ctrl_sm120 as norm_ctrl_sm120
+from sglang.kernels.ops.mamba.inkling2_sconv import REGSHIFT_PREFILL_MIN_ROWS
 from sglang.srt.configs.inkling2 import Inkling2MMConfig, Inkling2ModelConfig
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     MultimemAllGatherer,
@@ -355,6 +356,21 @@ class Inkling2DecoderLayer(nn.Module):
             state.finalize_layer_with(
                 self.layer_id,
                 lambda partial: self.mlp_sconv.routed_decode_epilogue(
+                    mlp, attention, partial, forward_batch
+                ),
+            )
+            return
+        if (
+            not self.mlp_sconv.is_dynamic
+            and forward_batch.forward_mode.is_extend()
+            and not forward_batch.forward_mode.is_target_verify()
+            and mlp.is_cuda
+            and mlp.dtype == torch.bfloat16
+            and mlp.shape[0] >= REGSHIFT_PREFILL_MIN_ROWS
+        ):
+            state.finalize_layer_with(
+                self.layer_id,
+                lambda partial: self.mlp_sconv.prefill_finalize_epilogue(
                     mlp, attention, partial, forward_batch
                 ),
             )

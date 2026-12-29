@@ -20,6 +20,8 @@ _INT_DTYPES = (
 )
 # Extend batches of at least this many rows use the 2-D tiled kernel.
 PREFILL_MIN_ROWS = 2048
+# Matches the sconv_prefill_regshift_kernel dispatch in inkling2/sconv.cuh.
+REGSHIFT_PREFILL_MIN_ROWS = 256
 
 
 @triton.jit
@@ -468,6 +470,28 @@ def short_convolution(
         assert x.is_cuda and x.stride(-1) == 1
         assert cache.ndim == 3 and cache.shape[1:] == (width - 1, x.shape[1])
         assert (track_mask is None) == (track_indices is None)
+        if (
+            not decode
+            and window is None
+            and not dynamic
+            and width == 4
+            and x.dtype == cache.dtype == torch.bfloat16
+            and x.shape[0] >= REGSHIFT_PREFILL_MIN_ROWS
+            and _cuda_sconv(
+                x,
+                weight,
+                None,
+                cache,
+                metadata,
+                output,
+                width=width,
+                head_dim=head_dim,
+                decode=False,
+                residual=use_residual,
+                scale=scale,
+            )
+        ):
+            return output
         if not decode and window is None and x.shape[0] >= PREFILL_MIN_ROWS:
             _sconv_prefill_kernel[
                 (triton.cdiv(x.shape[0], 16), triton.cdiv(x.shape[1], 128))
@@ -656,3 +680,47 @@ def routed_sconv_epilogue(
             **({"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}),
         )
     return out
+
+
+def sconv_prefill_finalize(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    cache: torch.Tensor,
+    metadata: dict,
+    attention: torch.Tensor,
+    partial: torch.Tensor | None = None,
+    *,
+    use_residual: bool = True,
+) -> torch.Tensor | None:
+    """Fused static prefill SConv + finalize_layer residual add (partial + attention + conv,
+    or attention + conv at a block boundary). Returns None if unsupported."""
+    rows, width = x.shape
+    if not rows:
+        return torch.empty_like(attention if partial is None else partial)
+    if (
+        weight.shape[1] != 4
+        or x.dtype != torch.bfloat16
+        or cache.dtype != torch.bfloat16
+        or rows < REGSHIFT_PREFILL_MIN_ROWS
+    ):
+        return None
+    out = torch.empty_like(attention if partial is None else partial)
+    scale = (weight.shape[1] + int(use_residual)) ** -0.5
+    if _cuda_sconv(
+        x,
+        weight,
+        None,
+        cache,
+        metadata,
+        None,
+        width=weight.shape[1],
+        head_dim=width,
+        decode=False,
+        residual=use_residual,
+        scale=scale,
+        partial=partial,
+        attention=attention,
+        out=out,
+    ):
+        return out
+    return None
