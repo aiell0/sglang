@@ -155,6 +155,11 @@ In `flash_attention_v4.py` (the SGLang wrapper), not in this directory:
 
 - Calls with MXFP8 block scales, relative-bias prefill / extend the old kernel takes, and on
   SM90 relative-bias decode, go to the frozen pre-sync copy (rule above).
+- Of the `rel_bias` calls that go to the copy, varlen causal BF16 ones with an extent that is a
+  multiple of 256, unpacked GQA, and either no left window or a causal left window matching the
+  extent (`window_size_left + 1 == rel_extent`) are sheared by a CUDA kernel
+  (`inkling2_shearing_bias_fast.py`, SGLang PR 58351) and reach the copy pre-sheared; the others
+  keep its CuTe `ShearingBias`.
 - Every other `rel_bias` call is served through `score_mod` / `aux_tensors`; pre-sheared bias
   outside the copy raises `NotImplementedError`.
 - An FP32 `out` for 16-bit inputs is filled by a cast of the 16-bit result.

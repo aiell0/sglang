@@ -139,6 +139,74 @@ def _legacy_rel_bias_ok(
     )
 
 
+# The bias sheared by the CUDA kernel into the copy's pre-sheared layout, or None where only
+# the copy's CuTe ShearingBias serves the call. The CUDA kernel aligns columns by unpacked
+# query row and supports both global causal (no left window, 0.0 left pad) and local causal
+# sliding-window layers whose window matches rel_extent (left + 1 == rel_extent, -inf left
+# pad); packed groups and non-matching windows stay on CuTe.
+def _fast_shear_rel_bias(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    rel_bias: torch.Tensor,
+    cu_seqlens_q: Optional[torch.Tensor],
+    cu_seqlens_k: Optional[torch.Tensor],
+    seqused_q: Optional[torch.Tensor],
+    seqused_k: Optional[torch.Tensor],
+    causal: bool,
+    window_size: Tuple[Optional[int], Optional[int]],
+    pack_gqa: Optional[bool],
+    mask_mod: Optional[Callable],
+) -> Optional[torch.Tensor]:
+    left, right = window_size
+    has_window_left = left is not None and left >= 0
+    rel_extent = rel_bias.shape[-1]
+    causal_window = (causal and not has_window_left) or (
+        has_window_left and (causal or right == 0) and left + 1 == rel_extent
+    )
+    if (
+        cu_seqlens_q is None
+        or seqused_q is not None
+        or (cu_seqlens_k is None and seqused_k is None)
+        or not causal_window
+        or mask_mod is not None
+        or not (pack_gqa is False or q.shape[-2] == k.shape[-2])
+        or rel_bias.dtype != torch.bfloat16
+        or rel_extent % 256 != 0
+    ):
+        return None
+
+    from sglang.kernels.ops.attention.flash_attn.cute_legacy.interface import (
+        _round_up_to_tile,
+        _shear_bias_empty,
+    )
+    from sglang.kernels.ops.attention.flash_attn.cute_legacy.testing import (
+        is_fake_mode,
+    )
+    from sglang.kernels.ops.attention.inkling2_shearing_bias_fast import (
+        fast_shearing_bias_varlen,
+    )
+
+    if is_fake_mode():
+        return None
+    total_q, num_heads, rel_extent = rel_bias.shape
+    bias = _shear_bias_empty(
+        (_round_up_to_tile(total_q, 128), num_heads, rel_extent + 256),
+        rel_bias.dtype,
+        rel_bias.device,
+    )
+    sheared = fast_shearing_bias_varlen(
+        rel_bias,
+        bias,
+        cu_seqlens_q=_maybe_contiguous(cu_seqlens_q),
+        cu_seqlens_k=_maybe_contiguous(cu_seqlens_k),
+        seqused_k=_maybe_contiguous(seqused_k),
+        # Read only when neither cu_seqlens_k nor seqused_k is given.
+        max_seqlen_k=0,
+        has_window_left=has_window_left,
+    )
+    return bias if sheared else None
+
+
 # Block scales, an unsplit float32 out and a bias tile of 64+ rows: the sheared kernel needs
 # 250880 > 232448 bytes of smem at hd 128 / MXFP8 / 16-bit bias (SM100, SM103, main too);
 # other layouts get the same cutoff, conservatively.
@@ -523,6 +591,22 @@ def flash_attn_varlen_func(
         # The old forward's open split count follows the batch size.
         if num_splits < 1 and qv is None and batch_invariance.is_batch_invariant():
             num_splits = 1
+        if rel_bias is not None and not rel_bias_presheared:
+            sheared_bias = _fast_shear_rel_bias(
+                q=q,
+                k=k,
+                rel_bias=rel_bias,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_k,
+                seqused_q=seqused_q,
+                seqused_k=seqused_k,
+                causal=causal,
+                window_size=window_size,
+                pack_gqa=pack_gqa,
+                mask_mod=mask_mod,
+            )
+            if sheared_bias is not None:
+                rel_bias, rel_bias_presheared = sheared_bias, True
         return _legacy_flash_attn_varlen_func(
             q=q,
             k=k,

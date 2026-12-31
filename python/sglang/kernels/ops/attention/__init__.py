@@ -654,6 +654,12 @@ register_op(
     _SM120_OR_SM121,
     target="sglang.kernels.ops.attention.inkling2_rel_verify_mxfp8_sm120:rel_verify_mxfp8_partials_sm120",
 )
+register_op(
+    "attention.fast_shearing_bias_varlen",
+    KernelBackend.JIT,
+    spec.CUDA_SM90_PLUS,
+    module="inkling2_shearing_bias_fast",
+)
 
 
 for _name in ("video_rotary", "temporal_rotary", "apply_rotary"):
